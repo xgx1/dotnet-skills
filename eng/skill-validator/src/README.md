@@ -161,6 +161,11 @@ of Codex's evolving server parser in `skill-validator`.
 
 > `--plugin` must be used alone. `--skills` and `--agents` can be combined.
 
+When reference scanning is enabled, `LEARN-LOCALE` flags Microsoft Learn URLs with a
+locale prefix, including in fenced code examples. Use locale-neutral links such as
+`https://learn.microsoft.com/dotnet/` so Learn can choose the reader's locale.
+This check does not send HTTP requests.
+
 ## `evaluate` flags
 
 | Flag | Default | Description |
@@ -327,8 +332,8 @@ scenarios:
 |------|-------------|
 | `output_contains` | Agent output contains `value` (case-insensitive) |
 | `output_not_contains` | Agent output does NOT contain `value` |
-| `output_matches` | Agent output matches `pattern` (regex) |
-| `output_not_matches` | Agent output does NOT match `pattern` |
+| `output_matches` | Agent output matches `pattern` (regex; case-insensitive unless the pattern starts with a flag group such as `(?m)` or `(?s)` that omits `i`) |
+| `output_not_matches` | Agent output does NOT match `pattern` (same case rule as `output_matches`) |
 | `file_exists` | File matching `path` glob exists in work dir |
 | `file_not_exists` | No file matching `path` glob exists in work dir |
 | `file_contains` | File matching `path` glob contains `value` |

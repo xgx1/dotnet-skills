@@ -1,6 +1,7 @@
 $entries = @()
 $plugins = @()
 . (Join-Path $PWD "eng/evaluation/path-safety.ps1")
+. (Join-Path $PWD "eng/evaluation/change-classification.ps1")
 if (Test-Path "agentic-workflows") {
   . (Join-Path $PWD "eng/evaluation/workflow-targets.ps1")
 }
@@ -140,13 +141,19 @@ function Get-PluginAgentEntries {
   )
   $pluginRoot = [IO.Path]::GetFullPath((Join-Path $contentRoot "plugins" $plugin))
   $manifestPath = Join-Path $pluginRoot "plugin.json"
-  if (-not (Test-Path $manifestPath)) { return @() }
-  try {
-    $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
-  } catch {
-    Write-Warning "Skipping agent discovery for '$plugin': malformed plugin.json"
+  if (-not (Test-Path $pluginRoot -PathType Container)) {
     return @()
   }
+  if (-not (Test-Path $manifestPath -PathType Leaf)) {
+    throw "Cannot discover agents for '$plugin': plugin.json is missing."
+  }
+  $manifestContent = Get-Content $manifestPath -Raw
+  $normalizedManifest = Get-ManifestWithoutVersion `
+    -Content $manifestContent -Label $manifestPath
+  if ($null -eq $normalizedManifest) {
+    throw "Cannot discover agents for '$plugin': plugin.json is invalid."
+  }
+  $manifest = $manifestContent | ConvertFrom-Json
   $declaredPaths = @($manifest.agents | Where-Object { -not [string]::IsNullOrWhiteSpace("$_") })
   if ($declaredPaths.Count -eq 0) { $declaredPaths = @("./agents/") }
 
@@ -218,7 +225,33 @@ if ("$env:GATE_PR_NUMBER" -ne "") {
   }
   try {
   $mergeBase = git merge-base $base $head
-  $changedFiles = git diff --name-only --diff-filter=ACMR $mergeBase $head
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace("$mergeBase")) {
+    throw "Could not determine a merge base for '$base' and '$head'."
+  }
+  $changedFiles = @(git diff --no-renames --name-only --diff-filter=ACMRD $mergeBase $head)
+  if ($LASTEXITCODE -ne 0) {
+    throw "Could not enumerate changed files for '$mergeBase..$head'."
+  }
+  $manifestChanges = @(Get-PluginManifestChanges `
+    -ChangedFiles $changedFiles -BaseCommit $mergeBase -HeadCommit $head)
+  $changedManifestPlugins = @($manifestChanges |
+    Where-Object { $_.Kind -eq "Behavior" } |
+    Select-Object -ExpandProperty Plugin)
+  foreach ($plugin in $changedManifestPlugins) {
+    $pluginRoot = Join-Path $contentRoot "plugins" $plugin
+    if (-not (Test-Path $pluginRoot -PathType Container)) {
+      continue
+    }
+    $manifestPath = Join-Path $pluginRoot "plugin.json"
+    if (-not (Test-Path $manifestPath -PathType Leaf)) {
+      throw "Changed root manifest for '$plugin' is missing at the evaluated head; target discovery cannot enumerate the production surface."
+    }
+    $normalizedManifest = Get-ManifestWithoutVersion `
+      -Content (Get-Content $manifestPath -Raw) -Label $manifestPath
+    if ($null -eq $normalizedManifest) {
+      throw "Changed root manifest for '$plugin' is invalid; target discovery cannot enumerate the production surface."
+    }
+  }
 
   # Check if any changed files are in infrastructure paths. The native
   # custom-agent lane executes eng/skill-validator/src, so those source
@@ -226,8 +259,13 @@ if ("$env:GATE_PR_NUMBER" -ne "") {
   $hasInfraChanges = $changedFiles |
     Where-Object {
       ($_ -match '^eng/vally-adapter/') -or
-      ($_ -match '^eng/evaluation/(?:find-targets|path-safety|workflow-targets)\.ps1$') -or
+      ($_ -match '^eng/evaluation-tools/') -or
+      ($_ -match '^eng/run-skill-evals\.sh$') -or
+      ($_ -match '^eng/evaluation/(?:change-classification|find-targets|path-safety|workflow-targets)\.ps1$') -or
+      ($_ -match '^eng/evaluation/nuget\.config$') -or
       ($_ -match '^eng/skill-validator/src/') -or
+      ($_ -match '^eng/skill-validator/Directory\.Build\.props$') -or
+      ($_ -match '^global\.json$') -or
       ($_ -match '^dotnet-skills\.experiment\.yaml$') -or
       $_ -match '^\.github/workflows/(evaluation|evaluation-run)\.yml$'
     } |
@@ -235,28 +273,80 @@ if ("$env:GATE_PR_NUMBER" -ne "") {
 
   # Also check for skill, agent, and test changes so we don't lose them.
   $hasSkillChanges = $changedFiles |
-    Where-Object { $_ -match '^(?:plugins/[^/]+/plugin\.json$|plugins/[^/]+/skills/[^/]+/|plugins/[^/]+/(?:[^/]+/)*[^/]+\.agent\.md$|tests/[^/]+/[^/]+/|tests/agentic-workflows/|agentic-workflows/|\.github/graders/)' } |
+    Where-Object { $_ -match '^(?:plugins/[^/]+/skills/[^/]+/|plugins/[^/]+/(?:[^/]+/)*[^/]+\.agent\.md$|tests/[^/]+/[^/]+/|tests/agentic-workflows/|agentic-workflows/|\.github/graders/)' } |
     Select-Object -First 1
+  if ($changedManifestPlugins.Count -gt 0) {
+    $hasSkillChanges = $true
+  }
 
   if ($hasInfraChanges -and -not $hasSkillChanges) {
     echo "is_infra=true" >> $env:GITHUB_OUTPUT
-    # Infra-only: evaluate a small random subset of plugins to keep
-    # the smoke-test fast while still catching regressions.
-    $allPlugins = @(Get-ChildItem -Path (Join-Path $contentRoot "plugins") -Directory -ErrorAction SilentlyContinue |
-      Where-Object {
-        (Test-Path (Join-Path $_.FullName "plugin.json")) -and
-        (Test-Path (Join-Path $contentRoot "tests" $_.Name))
-      } |
-      Select-Object -ExpandProperty Name)
-    $plugins = @($allPlugins | Get-Random -Count ([Math]::Min(2, $allPlugins.Count)))
-    Write-Host "Infrastructure changes detected, evaluating random subset: $($plugins -join ', ')"
-    $entries = @($plugins | ForEach-Object {
-      Get-PluginShardEntries -plugin $_ -contentRoot $contentRoot
-      Get-PluginAgentEntries -plugin $_ -contentRoot $contentRoot
-    })
-    if (Test-Path (Join-Path $contentRoot "agentic-workflows")) {
-      $entries += @(Get-WorkflowEntries -contentRoot $contentRoot)
+    # Infrastructure changes use fixed, validated sentinels for the Vally,
+    # native-agent, and agentic-workflow lanes. Running every eval in these
+    # large collections makes infrastructure validation depend on unrelated
+    # suite health.
+    $infraCanarySkills = [ordered]@{
+      "dotnet" = "csharp-refactoring"
+      "dotnet-msbuild" = "build-perf-diagnostics"
+      "dotnet-test" = "dotnet-test-runner"
     }
+    $infraCanaryPlugins = @($infraCanarySkills.Keys)
+    $entries = @($infraCanarySkills.GetEnumerator() | ForEach-Object {
+      $plugin = $_.Key
+      $skill = $_.Value
+      $skillEntries = @(Get-PluginShardEntries `
+        -plugin $plugin -contentRoot $contentRoot -selectedSkills @($skill))
+      if ($skillEntries.Count -ne 1) {
+        throw "Infrastructure canary '$plugin/$skill' does not resolve to exactly one skill evaluation entry."
+      }
+      if ($plugin -eq "dotnet-test") {
+        $skillEntries[0].canary_stimuli = @(
+          "Preserve the runner for a classic packages.config project",
+          "Exclude slow integration tests on VSTest MSTest",
+          "Keep MTP coverage arguments behind the separator in SDK 10 VSTest mode",
+          "Enable diagnostic logs for a native MTP project",
+          "Filter xUnit v3 tests by class on MTP",
+          "Exclude a TUnit category with treenode-filter",
+          "Use the repository unit-test entry point",
+          "SDK 10 VSTest mode bridges to an MSTest.Sdk MTP project",
+          "SDK 9 runner without bridge remains on VSTest",
+          "Negative: VSTest project cannot use MTP hot reload",
+          "Distinguish partially covered branches from covered lines",
+          "Recompute complexity instead of trusting a stale source comment"
+        )
+      }
+      $skillEntries
+    })
+    $infraAgentPlugin = "dotnet-msbuild"
+    $infraAgent = "build-perf"
+    $agentEntries = @(Get-PluginAgentEntries `
+      -plugin $infraAgentPlugin -contentRoot $contentRoot `
+      -selectedAgents @($infraAgent))
+    if ($agentEntries.Count -ne 1) {
+      throw "Infrastructure canary '$infraAgentPlugin/agent.$infraAgent' does not resolve to exactly one agent evaluation entry."
+    }
+    $entries += $agentEntries
+    $infraWorkflowPackage = "build-failure-analysis"
+    try {
+      $workflowEntries = @(Get-WorkflowEntries `
+        -contentRoot $contentRoot -selectedPackages @($infraWorkflowPackage))
+    } catch {
+      throw "Infrastructure canary 'agentic-workflows/$infraWorkflowPackage' could not be resolved: $($_.Exception.Message)"
+    }
+    if ($workflowEntries.Count -ne 1) {
+      throw "Infrastructure canary 'agentic-workflows/$infraWorkflowPackage' does not resolve to exactly one workflow evaluation entry."
+    }
+    $entries += $workflowEntries
+    $selectedCanaryPlugins = @($entries |
+      Select-Object -ExpandProperty plugin -Unique)
+    $missingCanaryPlugins = @($infraCanaryPlugins |
+      Where-Object { $_ -notin $selectedCanaryPlugins })
+    if ($missingCanaryPlugins.Count -gt 0) {
+      throw "Infrastructure canary plugins are unavailable: $($missingCanaryPlugins -join ', ')."
+    }
+    $canaryNames = @($infraCanarySkills.GetEnumerator() |
+      ForEach-Object { "$($_.Key)/$($_.Value)" })
+    Write-Host "Infrastructure changes detected, evaluating fixed Vally canaries: $($canaryNames -join ', '); native agent canary: $infraAgentPlugin/agent.$infraAgent; workflow canary: agentic-workflows/$infraWorkflowPackage."
   } else {
     # Extract unique plugin/skill pairs from changed skill sources and
     # non-agent eval directories.
@@ -285,14 +375,6 @@ if ("$env:GATE_PR_NUMBER" -ne "") {
     $changedSkillSourcePlugins = @($changedFiles |
       ForEach-Object {
         if ($_ -match '^plugins/([^/]+)/skills/[^/]+/') {
-          $Matches[1]
-        }
-      } |
-      Where-Object { $_ } |
-      Sort-Object -Unique)
-    $changedManifestPlugins = @($changedFiles |
-      ForEach-Object {
-        if ($_ -match '^plugins/([^/]+)/plugin\.json$') {
           $Matches[1]
         }
       } |
@@ -333,6 +415,7 @@ if ("$env:GATE_PR_NUMBER" -ne "") {
 
     $agentPlugins = @(
       $changedAgentSourcePlugins + $changedSkillSourcePlugins + $changedManifestPlugins + $changedTestPlugins |
+        Where-Object { $_ -ne 'agentic-workflows' } |
         Sort-Object -Unique)
     $entries += @($agentPlugins | ForEach-Object {
       $plugin = $_
@@ -351,15 +434,23 @@ if ("$env:GATE_PR_NUMBER" -ne "") {
     $allWorkflows = $workflowChanges | Where-Object {
       $_ -match '^agentic-workflows/[^/]+$|^\.github/graders/|^tests/agentic-workflows/(?:[^/]+$|graders/|_)'
     } | Select-Object -First 1
-    $selectedPackages = @()
-    if (-not $allWorkflows) {
+    if ($allWorkflows) {
+      $entries += @(Get-WorkflowEntries -contentRoot $contentRoot)
+    } else {
       $selectedPackages = @($workflowChanges | ForEach-Object {
         if ($_ -match '^(?:agentic-workflows|tests/agentic-workflows)/([^/]+)/') {
           $Matches[1]
         }
-      } | Sort-Object -Unique)
+      } | Sort-Object -Unique | Where-Object {
+        $sourceDir = Join-Path $contentRoot "agentic-workflows" $_
+        $testsDir = Join-Path $contentRoot "tests" "agentic-workflows" $_
+        (Test-Path $sourceDir -PathType Container) -or
+        (Test-Path $testsDir -PathType Container)
+      })
+      if ($selectedPackages.Count -gt 0) {
+        $entries += @(Get-WorkflowEntries -contentRoot $contentRoot -selectedPackages $selectedPackages)
+      }
     }
-    $entries += @(Get-WorkflowEntries -contentRoot $contentRoot -selectedPackages $selectedPackages)
   }
   } finally {
     git worktree remove $contentRoot --force
@@ -370,9 +461,6 @@ if ("$env:GATE_PR_NUMBER" -ne "") {
   # Schedule covers everything; workflow_dispatch can optionally
   # narrow to a single plugin via the `plugin` input for ad-hoc
   # smoke tests without committing to main.
-  # Exclude experimental plugins from scheduled runs — they are
-  # evaluated only on-demand via /evaluate on PRs.
-  $excludeFromSchedule = @('dotnet-experimental')
   $dispatchPlugin = "$env:INPUT_PLUGIN"
   if ("$env:EVAL_EVENT_NAME" -eq "workflow_dispatch" -and $dispatchPlugin) {
     # Restrict to a simple directory-name shape before any path
@@ -391,8 +479,7 @@ if ("$env:GATE_PR_NUMBER" -ne "") {
     $plugins = @(Get-ChildItem -Path "plugins" -Directory |
       Where-Object {
         (Test-Path (Join-Path $_.FullName "plugin.json")) -and
-        (Test-Path (Join-Path "tests" $_.Name)) -and
-        ($_.Name -notin $excludeFromSchedule)
+        (Test-Path (Join-Path "tests" $_.Name))
       } |
       Select-Object -ExpandProperty Name)
   }
@@ -417,7 +504,7 @@ $plugins = @($entries | ForEach-Object { $_.plugin } | Sort-Object -Unique)
 # the selected executor models, attaching a cross-family primary judge
 # (judge is never the same MODEL as the executor, and cross-family
 # where possible). Every trigger resolves to a
-# cross-family profile: the two DEFAULT models are the floor (every PR
+# cross-family profile: the DEFAULT models are the floor (every PR
 # gate and every scheduled day a heavier tier does not occupy), and
 # heavier profiles are opt-in via a workflow_dispatch matrix_profile,
 # a /evaluate flag on a PR, or a scheduled cadence day.
@@ -431,18 +518,18 @@ $evalBody = @("$env:EVAL_COMMENT_BODY", "$env:EVAL_REVIEW_BODY") |
 if ($evt -eq 'workflow_dispatch') {
   # Manual dispatch: an explicit profile wins; anything else (empty
   # input, a PR-gate auto-dispatch, or a whole-repo sweep) falls through
-  # to the two DEFAULT cross-family models set above.
+  # to the DEFAULT cross-family models set above.
   $mp = "$env:MATRIX_PROFILE_INPUT"
-  if ($mp -and $mp -in @('default','mid','sol','full','newer')) {
+  if ($mp -and $mp -in @('default','mid','sol','focus','full','newer','fusion','fusion-remaining','haiku-judge-trial')) {
     $matrixProfile = $mp
   }
 } elseif ($evalBody) {
   # PR gate: the DEFAULT models run on every authorized /evaluate. Flags
-  # opt into heavier coverage: --mid (cheap models), --sol (gpt-5.6-sol),
-  # --newer (frontier), --full (the expensive super-set). --full is
-  # intentionally under-advertised; warn when it is used so it stays rare.
+  # opt into heavier coverage: --mid (cheap models), --sol (Sol alone),
+  # --focus (Sol and Terra), --newer (frontier), or --full (the expensive
+  # super-set). Warn when --full is used so it stays rare.
   # Anchor each flag on token boundaries ((?:^|\s) before, (?=\s|$)
-  # after) so a malformed near-miss like --fuller, --solar, or
+  # after) so a malformed near-miss like --fuller, --focused, or
   # --midnight does NOT silently select an expensive profile — it falls
   # through to the default. \s boundaries also match newlines, so a flag
   # anywhere in a multi-line review body is still recognized.
@@ -451,13 +538,14 @@ if ($evt -eq 'workflow_dispatch') {
     Write-Host "::warning::/evaluate --full requested: runs defaults + haiku + mai + gpt-5.3-codex. This is expensive — exercise sparingly."
   }
   elseif ($evalBody -match '(?:^|\s)--newer(?=\s|$)') { $matrixProfile = 'newer' }
+  elseif ($evalBody -match '(?:^|\s)--focus(?=\s|$)') { $matrixProfile = 'focus' }
   elseif ($evalBody -match '(?:^|\s)--sol(?=\s|$)') { $matrixProfile = 'sol' }
   elseif ($evalBody -match '(?:^|\s)--mid(?=\s|$)') { $matrixProfile = 'mid' }
   else { $matrixProfile = 'default' }
 } elseif ($evt -in @('pull_request','pull_request_target')) {
   # Same-repo / fork PR events. The heavy evaluation only runs once a
   # maintainer authorizes it through the gate, but when it does the PR
-  # gate defaults to the two DEFAULT models (cross-family).
+  # gate defaults to the DEFAULT models (cross-family).
   $matrixProfile = 'default'
 } elseif ($evt -eq 'schedule') {
   # Deterministic weekly cadence, keyed off the exact cron string that
@@ -468,57 +556,91 @@ if ($evt -eq 'workflow_dispatch') {
   #
   #   Mon/Wed/Fri -> default  (the 2 default models; the daily floor)
   #   Tue/Sat     -> mid      (cheap models, lower-cadence signal)
-  #   Thu         -> sol      (gpt-5.6-sol alone; no defaults that day)
+  #   Thu         -> focus    (gpt-6.1-sol and gpt-6.1-terra)
   #   Sun         -> newer    (frontier models alone; no defaults)
   #
-  # Heavy tiers (sol, newer) deliberately REPLACE the defaults on their
+  # Heavy tiers (focus, newer) deliberately REPLACE the defaults on their
   # day rather than co-run them, to cap spend on the expensive models.
   $sched = "$env:EVAL_SCHEDULE"
   switch ($sched) {
     '0 7 * * 1,3,5' { $matrixProfile = 'default' }
     '0 7 * * 2,6'   { $matrixProfile = 'mid' }
-    '0 7 * * 4'     { $matrixProfile = 'sol' }
+    '0 7 * * 4'     { $matrixProfile = 'focus' }
     '0 7 * * 0'     { $matrixProfile = 'newer' }
     default         { $matrixProfile = 'default' }
   }
 }
 
-if ($matrixProfile -in @('default','mid','sol','full','newer')) {
-  # §10.2 model tiers. Cost-optimized cadence: the two DEFAULT models
-  # ({claude-sonnet-5, gpt-5.6-luna}) carry every PR and every scheduled day that
+if ($matrixProfile -in @('fusion', 'fusion-remaining')) {
+  if ($matrixProfile -eq 'fusion-remaining') {
+    if ("$env:INPUT_PLUGIN") { throw "fusion-remaining requires an empty plugin input" }
+    $entries = @($entries | Where-Object { $_.plugin -notin @('dotnet', 'dotnet-msbuild', 'dotnet-test') })
+    Write-Host "Fusion remaining scope excludes dotnet, dotnet-msbuild, and dotnet-test"
+  }
+  $matrixProfile = 'fusion'
+  $unsupported = @($entries | Where-Object { $_.target_kind -ne 'skill' })
+  if ($unsupported.Count -gt 0) {
+    Write-Host "::warning::Fusion supports the Vally skill lane only; excluding $($unsupported.Count) native agent/workflow entries: $($unsupported.name -join ', ')"
+  }
+  $entries = @($entries | Where-Object { $_.target_kind -eq 'skill' })
+  $plugins = @($entries | ForEach-Object { $_.plugin } | Sort-Object -Unique)
+}
+
+if ($matrixProfile -in @('default','mid','sol','focus','full','newer','fusion')) {
+  # §10.2 model tiers. Cost-optimized cadence: the DEFAULT models
+  # ({claude-sonnet-5.5, gpt-6-luna}) carry every PR and every scheduled day that
   # no heavier tier occupies. The cheap MID models run at a lower cadence
-  # for periodic signal. The SOL and frontier NEWER tiers run
+  # for periodic signal. The FOCUS and frontier NEWER tiers run
   # once a week and DO NOT co-run the defaults (they replace them that
   # day). FULL is the opt-in PR super-set (defaults + mid); it is
   # expensive and deliberately under-advertised — use sparingly.
   $profileModels = @{
-    'default' = @('claude-sonnet-5', 'gpt-5.6-luna')
-    'mid'     = @('claude-haiku-4.5', 'mai-code-1.1-flash', 'gpt-5.3-codex')
-    'sol'     = @('gpt-5.6-sol')
-    'full'    = @('claude-sonnet-5', 'gpt-5.6-luna', 'claude-haiku-4.5', 'mai-code-1.1-flash', 'gpt-5.3-codex')
-    'newer'   = @('gpt-6-astra', 'claude-opus-5')
+    'default' = @('claude-sonnet-5.5', 'gpt-6-luna')
+    'mid'     = @('claude-haiku-4.5', 'mai-code-2-flash', 'gpt-5.3-codex')
+    'sol'     = @('gpt-6.1-sol')
+    'focus'   = @('gpt-6.1-sol', 'gpt-6.1-terra')
+    'full'    = @('claude-sonnet-5.5', 'gpt-6-luna', 'claude-haiku-4.5', 'mai-code-2-flash', 'gpt-5.3-codex')
+    'newer'   = @('gpt-6-astra', 'claude-opus-5.5')
+    'fusion'  = @('auto')
   }
   # §10.5 judge routing. Primary = cross-family (never the same model, and
   # a different family in every case here).
-  #   - Non-GPT executor legs (Claude/MAI) are judged by gpt-5.6-terra.
+  #   - Non-GPT executor legs (Claude/MAI) are judged by gpt-6.1-terra.
   #   - GPT executor legs are judged by claude-haiku-4.5.
+  #   - auto (Fusion High) routes to GPT and Claude models, including
+  #     gpt-6.1-terra but not claude-haiku-4.5, so Haiku judges it.
   $judgeRoutes = @{
-    'gpt-5.6-luna'            = @{ judge = 'claude-haiku-4.5' }
-    'claude-haiku-4.5'        = @{ judge = 'gpt-5.6-terra' }
-    'mai-code-1.1-flash'      = @{ judge = 'gpt-5.6-terra' }
+    'auto'                    = @{ judge = 'claude-haiku-4.5' }
+    'gpt-6-luna'              = @{ judge = 'claude-haiku-4.5' }
+    'claude-haiku-4.5'        = @{ judge = 'gpt-6.1-terra' }
+    'mai-code-2-flash'        = @{ judge = 'gpt-6.1-terra' }
     'gpt-5.3-codex'           = @{ judge = 'claude-haiku-4.5' }
-    'gpt-5.6-sol'             = @{ judge = 'claude-haiku-4.5' }
+    'gpt-6.1-sol'             = @{ judge = 'claude-haiku-4.5' }
+    'gpt-6.1-terra'           = @{ judge = 'claude-haiku-4.5' }
     'gpt-6-astra'             = @{ judge = 'claude-haiku-4.5' }
-    'claude-sonnet-5'         = @{ judge = 'gpt-5.6-terra' }
-    'claude-opus-5'           = @{ judge = 'gpt-5.6-terra' }
+    'claude-sonnet-5.5'       = @{ judge = 'gpt-6.1-terra' }
+    'claude-opus-5.5'         = @{ judge = 'gpt-6.1-terra' }
+    'gemini-4-neon'           = @{ judge = 'gpt-6.1-terra' }
   }
   $models = $profileModels[$matrixProfile]
+  # The scheduled model changes leave existing explicit PR and manual profiles intact.
+  if ($evt -eq 'schedule' -and $matrixProfile -eq 'default') {
+    $models = @($models) + @('auto')
+  } elseif ($evt -eq 'schedule' -and $matrixProfile -eq 'newer') {
+    $models = @('claude-opus-5.5', 'gemini-4-neon')
+  }
   $expanded = @()
+  $skippedFusion = @()
   foreach ($e in $entries) {
     foreach ($m in $models) {
+      # Fusion runs only through the Vally skill lane (SDK autoTier routing).
+      if ($m -eq 'auto' -and $e.target_kind -and $e.target_kind -ne 'skill') {
+        $skippedFusion += $e.name
+        continue
+      }
       $route = $judgeRoutes[$m]
       if (-not $route) { throw "No judge route defined for model '$m'" }
-      $expanded += @{
+      $entry = @{
         name        = "$($e.name)--$m"
         plugin      = $e.plugin
         target_kind = if ($e.target_kind) { $e.target_kind } else { "skill" }
@@ -529,9 +651,16 @@ if ($matrixProfile -in @('default','mid','sol','full','newer')) {
         model       = $m
         judge       = $route.judge
       }
+      if ($e.ContainsKey("canary_stimuli")) {
+        $entry.canary_stimuli = $e.canary_stimuli
+      }
+      $expanded += $entry
     }
   }
   $entries = $expanded
+  if ($skippedFusion.Count -gt 0) {
+    Write-Host "Fusion (auto) supports the Vally skill lane only; skipped it for $($skippedFusion.Count) native agent/workflow entries: $($skippedFusion -join ', ')"
+  }
   Write-Host "Cross-family profile '$matrixProfile': expanded to $($entries.Count) entries across $($models.Count) model(s)"
 }
 

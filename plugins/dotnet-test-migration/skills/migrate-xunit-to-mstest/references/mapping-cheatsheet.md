@@ -33,7 +33,7 @@ Target framework throughout: **MSTest v4** (the few v3-only spellings are explic
 | xUnit | MSTest |
 |---|---|
 | *(no class attribute)* | `[TestClass]` (required) |
-| *(no class modifier)* | Preserve the original hierarchy. Do **not** add `sealed` mechanically -- base/derived test classes are common in xUnit and sealing would break them. `writing-mstest-tests` can apply `sealed` as a follow-up where appropriate. |
+| *(no class modifier)* | Preserve the original hierarchy. Do **not** add `sealed` mechanically -- base/derived test classes are common in xUnit and sealing would break them. After parity, see the MSTest reference in `test-authoring` for when `sealed` is appropriate. |
 | `[Fact]` | `[TestMethod]` |
 | `[Theory]` | `[TestMethod]` (MSTest 3+ unified; `[DataTestMethod]` still works but is not needed) |
 | `[Fact(DisplayName = "x")]` | MSTest 4: `[TestMethod(DisplayName = "x")]`; MSTest 3: `[TestMethod("x")]` |
@@ -41,16 +41,17 @@ Target framework throughout: **MSTest v4** (the few v3-only spellings are explic
 | `[Fact(Skip = "reason")]` | `[TestMethod]` + `[Ignore("reason")]` (the `[Ignore]` attribute alone does not discover a test -- you still need `[TestMethod]`) |
 | `[Fact(Timeout = 5000)]` | `[TestMethod]` + `[Timeout(5000)]` (same -- `[Timeout]` is a modifier, not a discovery attribute) |
 | `[Trait("Category", "Unit")]` | `[TestCategory("Unit")]` |
-| `[Trait("Owner", "alice")]` | `[TestProperty("Owner", "alice")]` |
+| `[Trait("Owner", "alice")]` | `[Owner("alice")]` on each affected test method (`Owner` targets methods only; expand xUnit v3 class/assembly owner traits to their tests). `Owner` is a reserved VSTest property and is rejected by `TestPropertyAttribute` |
 | `[Collection("Db")]` | Step 8 + Step 11: `[DoNotParallelize]` (serialization) + `[ClassInitialize]` (sharing) -- preserve scope explicitly |
-| Custom `FactAttribute` subclass | Custom `TestMethodAttribute` subclass overriding `ExecuteAsync` (MSTest v4). See `writing-mstest-tests` and `migrate-mstest-v3-to-v4` for `CallerInfo` constructor pattern |
+| Custom `FactAttribute` subclass | Custom `TestMethodAttribute` subclass overriding `ExecuteAsync` (MSTest v4). See `migrate-mstest-v3-to-v4` for the `CallerInfo` constructor pattern |
 | Custom `TheoryAttribute` subclass | Same -- subclass `TestMethodAttribute`; expose data via `ITestDataSource` |
 
 > Both `[TestCategory]` and `[TestProperty]` are **filterable** at runtime:
 > - `[TestCategory("Unit")]` -> `--filter "TestCategory=Unit"` (VSTest) / `--filter-trait "TestCategory=Unit"` (MTP); targets `Assembly`, `Class`, and `Method`
-> - `[TestProperty("Owner", "alice")]` -> `--filter "Owner=alice"` (VSTest) / `--filter-trait "Owner=alice"` (MTP); targets `Class` and `Method` only (no `AttributeTargets.Assembly`)
+> - `[Owner("alice")]` -> `--filter "Owner=alice"` (VSTest) / `--filter-trait "Owner=alice"` (MTP); targets `Method` only
+> - `[TestProperty("Key", "Value")]` -> `--filter "Key=Value"` (VSTest) / `--filter-trait "Key=Value"` (MTP); targets `Class` and `Method` only (no `AttributeTargets.Assembly`)
 >
-> Use `[TestCategory]` for the conventional category trait; use `[TestProperty]` for arbitrary key/value metadata at class/method scope. An `[assembly: Trait("Category", ...)]` in xUnit can be migrated to `[assembly: TestCategory(...)]`. An assembly-level `[Trait]` with an arbitrary key cannot map to `[assembly: TestProperty(...)]` -- collapse it to `[assembly: TestCategory(...)]` or move it down to every class (see Section 8).
+> Use `[TestCategory]` for the conventional category trait, method-level `[Owner]` for the reserved owner property, and `[TestProperty]` for other key/value metadata at class/method scope. An `[assembly: Trait("Category", ...)]` in xUnit can be migrated to `[assembly: TestCategory(...)]`. Expand class/assembly owner traits to method-level `[Owner]` on every affected test, preserving each value. An assembly-level `[Trait]` with another arbitrary key cannot map to `[assembly: TestProperty(...)]` -- collapse it to `[assembly: TestCategory(...)]` only if that preserves filtering semantics, or move it down to every class (see Section 8).
 >
 > **Conditional skips** (xUnit `[Trait("OS", "Windows")]` patterns that gate execution): MSTest 3.10+ offers dedicated condition attributes -- `[OSCondition]` and `[CICondition]` -- which are usually a better fit than overloading `[TestCategory]` for environmental gating. (There is no `ArchitectureCondition` or `NonParallelizableCondition` attribute in MSTest; for non-parallel intent use `[DoNotParallelize]`, and for architecture gating fall back to `if (RuntimeInformation.OSArchitecture != ...) Assert.Inconclusive(...)`.) See Section 3.9.
 
@@ -63,7 +64,7 @@ Target framework throughout: **MSTest v4** (the few v3-only spellings are explic
 | `[InlineData(null)]` | `[DataRow(null)]` |
 | `[MemberData(nameof(Cases))]` returning `IEnumerable<object[]>` | `[DynamicData(nameof(Cases))]` returning `IEnumerable<object[]>` |
 | `[MemberData(nameof(Cases), MemberType = typeof(X))]` | `[DynamicData(nameof(Cases), typeof(X))]` |
-| `[MemberData(nameof(Cases))]` returning `TheoryData<int, string>` | `[DynamicData(nameof(Cases))]` returning `IEnumerable<object[]>`, `IEnumerable<(int, string)>` (MSTest 3.7+ ValueTuple), or `IEnumerable<TestDataRow<(int, string)>>` (strongly-typed with per-row `DisplayName`/`Ignore` metadata -- see [docs](https://learn.microsoft.com/en-us/dotnet/core/testing/unit-testing-mstest-writing-tests-data-driven#supported-data-source-types)) |
+| `[MemberData(nameof(Cases))]` returning `TheoryData<int, string>` | `[DynamicData(nameof(Cases))]` returning `IEnumerable<object[]>`, `IEnumerable<(int, string)>` (MSTest 3.7+ ValueTuple), or `IEnumerable<TestDataRow<(int, string)>>` (strongly-typed with per-row `DisplayName`/`Ignore` metadata -- see [docs](https://learn.microsoft.com/dotnet/core/testing/unit-testing-mstest-writing-tests-data-driven#supported-data-source-types)) |
 | `[MemberData(nameof(Method), arg1, arg2)]` (parameterized member) | **Manual** -- convert to a parameterless property/method, or move parameter logic into the test method |
 | `[ClassData(typeof(MyData))]` where `MyData : IEnumerable<object[]>` | Expose a static `IEnumerable<object[]> Cases => new MyData();` and use `[DynamicData(nameof(Cases))]` |
 | `[ClassData(typeof(MyData))]` where `MyData : TheoryData<...>` | Same approach; convert `TheoryData<...>` to `IEnumerable<object[]>` or ValueTuples |
@@ -224,7 +225,7 @@ These xUnit assertions have no MSTest equivalent. Convert each manually:
 | `IAsyncLifetime.InitializeAsync()` | `[TestInitialize] public async Task InitAsync()` |
 | `IAsyncLifetime.DisposeAsync()` | `[TestCleanup] public async Task CleanupAsync()` |
 
-> Per `writing-mstest-tests`: prefer the constructor for sync initialization (it allows `readonly` fields and works correctly with nullability). Use `[TestInitialize]` only for async setup or when `TestContext` is needed but you have not adopted constructor injection.
+> Prefer the constructor for sync initialization (it allows `readonly` fields and works correctly with nullability). Use `[TestInitialize]` only for async setup or when `TestContext` is needed but you have not adopted constructor injection.
 
 ### Class-level fixtures (shared across tests in one class)
 
@@ -258,19 +259,15 @@ public sealed class OrderTests
 
 ### Cross-class fixtures (`ICollectionFixture<T>` / `[CollectionDefinition]`)
 
-xUnit collections do two things at once: (1) share a fixture instance across multiple test classes, **and** (2) serialize execution of those classes (no parallel execution within a collection). MSTest decouples these:
+xUnit shares one `ICollectionFixture<T>` instance among a collection's members and disposes it when the collection finishes. A collection-specific static `Lazy<T>` can share the instance, but only its initialization is synchronized. Use a single cleanup owner; per-class cleanup must not dispose a fixture that another class may still need. MSTest has no built-in collection cleanup hook. Use `[AssemblyInitialize]` only for genuinely assembly-wide setup. If you dispose a lazily created collection fixture in `[AssemblyCleanup]`, guard against creating it during cleanup and disclose that disposal is delayed to assembly end. If collection-end disposal is required, arrange explicit collection-scoped lifecycle management or flag it for manual migration.
 
-- **Sharing** -> `[AssemblyInitialize]` (genuinely process-wide) **or** static `Lazy<T>` shared helper referenced by each class's `[ClassInitialize]`
-- **Serialization** -> `[DoNotParallelize]` on each member class
-
-Map deliberately:
-
-| xUnit collection setup | MSTest equivalent |
+| xUnit collection setup | MSTest scheduling with class-level parallelism |
 |---|---|
-| `[CollectionDefinition("Db")]` + `ICollectionFixture<DbFixture>`, member classes have `[Collection("Db")]`, parallelization default | Static `Lazy<DbFixture>` helper + `[ClassInitialize]` per class. No `[DoNotParallelize]` needed |
-| Same but `[CollectionDefinition("Db", DisableParallelization = true)]` | Same as above + `[DoNotParallelize]` on each member class |
-| Genuinely process-wide singleton (e.g., `WebApplicationFactory` for a TestServer the whole assembly hits) | `[AssemblyInitialize]` + `[AssemblyCleanup]` in a dedicated `AssemblySetup` class -- with the user's explicit acknowledgement that scope widens to the whole assembly |
+| Multi-class collection in the default `collections` mode | `[DoNotParallelize]` on each member class preserves member serialization, but also prevents those classes from overlapping unrelated tests. Keep unrelated classes eligible for parallelism with one another. |
+| `[CollectionDefinition("Db", DisableParallelization = true)]` | `[DoNotParallelize]` on each member class, even when the collection has only one member. The source already barred overlap with other collections. |
 | Custom `ITestCollectionOrderer` | **Manual** -- MSTest's `[TestMethodAttribute]` ordering model is different; flag for review |
+
+If the assembly already runs serially, no additional scheduling attribute is needed. If the source allows overlap with other collections and that overlap is required, `[DoNotParallelize]` is not equivalent: use a collection-scoped scheduling strategy or flag it for manual migration.
 
 ### Assembly-level fixtures
 
@@ -304,13 +301,41 @@ xUnit v2 has no equivalent of `TestContext.Current.CancellationToken` -- skip th
 
 | xUnit default | MSTest equivalent |
 |---|---|
-| Parallel across test classes, serial within a class | `[assembly: Parallelize(Workers = 0, Scope = ExecutionScope.ClassLevel)]` |
+| Parallel across collections, serial within a collection | `[assembly: Parallelize(Workers = 0, Scope = ExecutionScope.ClassLevel)]` plus the collection restrictions below |
 | xUnit + `[CollectionBehavior(DisableTestParallelization = true)]` | Omit `[assembly: Parallelize]` |
 | xUnit + `[CollectionBehavior(MaxParallelThreads = N)]` | `[assembly: Parallelize(Workers = N, Scope = ExecutionScope.ClassLevel)]` |
-| `[Collection("Db")]` (forces serial within the collection) | `[DoNotParallelize]` on each member class |
-| `[CollectionDefinition("Db", DisableParallelization = true)]` | Same -- `[DoNotParallelize]` on each member class |
+| Multiple classes in `[Collection("Db")]` in `collections` mode | With class-level parallelism, `[DoNotParallelize]` on each member class also prevents overlap with unrelated tests; disclose this difference |
+| `[CollectionDefinition("Db", DisableParallelization = true)]` | With class-level parallelism, `[DoNotParallelize]` on each member class preserves the source's lack of overlap with other collections |
 
-> Do not use `ExecutionScope.MethodLevel` to "match xUnit". MethodLevel parallelizes methods *within* a class, which xUnit never does.
+> Do not use `ExecutionScope.MethodLevel` to match xUnit's collection mode: it parallelizes methods *within* a class. For xUnit v3 4.0+ `all` mode, report that MSTest has no exact equivalent rather than silently selecting ClassLevel or MethodLevel.
+
+### `xunit.runner.json`
+
+Delete `xunit.runner.json` after porting the settings that affect behavior. Two settings control different scopes and must be translated independently:
+
+- `parallelizeAssembly` controls whether the runner overlaps **different test assemblies**. It never changes scheduling inside an assembly, so it never decides whether `[assembly: Parallelize]` is emitted.
+- VSTest `MaxCpuCount` and MTP `--max-parallel-test-modules` apply to the entire invocation. Change the invocation's concurrency only if it preserves the effective scheduling policy of all participating modules. An assembly's `true` is consent to overlap, not permission to override another module's opt-out. If a shared invocation cannot preserve those policies, keep its settings and report the gap. A single-module invocation needs no cross-assembly setting.
+- `parallelizeTestCollections` (plus `maxParallelThreads`) controls concurrency **inside** the assembly. For each omitted JSON setting, first use the corresponding assembly-level `[CollectionBehavior]` policy when present; otherwise use the xUnit runner default. In particular, omitted `parallelizeTestCollections` is not equivalent to explicitly enabling it when `[CollectionBehavior(DisableTestParallelization = true)]` is present. Resolve the effective enablement and thread limit before deciding whether to emit `[assembly: Parallelize]` and what `Workers` value to use.
+
+With xUnit v3 4.0+ and a supporting runner, resolve the effective mode and thread limit before applying the legacy rows below. An explicit runner override takes precedence; in JSON, `parallelMode` wins over `parallelizeTestCollections` (whose `true` and `false` map to `collections` and `none`). Without a configured override, use assembly-level `[Parallelization(Mode = ..., MaxThreads = ...)]` before defaults (`collections` and processor count). `none` stays serial; `collections` uses the class-level mapping below, accounting for named collections; `all` requires a reported gap. Resolve the thread limit independently: use configured `maxParallelThreads` when supplied, otherwise assembly-level `MaxThreads`, then the default.
+
+| xUnit setting | MSTest equivalent |
+|---|---|
+| `"parallelizeAssembly": false` | Cross-assembly, runner-level. When serial module execution preserves the shared invocation's policy, use MTP `dotnet test` (.NET 10+ SDK MTP mode) `--max-parallel-test-modules 1` or VSTest `.runsettings` `MaxCpuCount=1` for one invocation over multiple test DLLs. If there is no equivalent, report the gap. Resolve in-assembly scheduling independently |
+| `"parallelizeAssembly": true` | Cross-assembly. When all participating modules permit overlap and the source invocation enables it, preserve it using VSTest `.runsettings` `MaxCpuCount=0` (available processors) or the intended MTP `--max-parallel-test-modules` limit. Do not add `[assembly: Parallelize]` for this setting alone |
+| Effective `"parallelizeTestCollections": true` | `[assembly: Parallelize(Workers = 0, Scope = ExecutionScope.ClassLevel)]` (use the effective `maxParallelThreads` value for `Workers` when set) -- even when `parallelizeAssembly` is `false` |
+| Effective `"parallelizeTestCollections": false` | MSTest's serial default; omit `[assembly: Parallelize]` |
+| Omitted `"parallelizeTestCollections"` / `"maxParallelThreads"` | Resolve each omitted setting from assembly-level `[CollectionBehavior]` first, then xUnit defaults. Apply the resulting enablement and thread limit using the rows above; do not assume omitted `parallelizeTestCollections` means `true` or omitted `maxParallelThreads` means `Workers = 0` when the assembly policy specifies otherwise |
+| Effective `"maxParallelThreads": N` | `[assembly: Parallelize(Workers = N, Scope = ExecutionScope.ClassLevel)]` (unless effective `parallelizeTestCollections` is `false`) |
+| `"diagnosticMessages": true` | Use diagnostic CLI output or `.runsettings` verbosity |
+| `"longRunningTestSeconds": N` | A positive value reports a non-failing diagnostic after N seconds of waiting when `diagnosticMessages` is enabled; `0` disables it. Preserve a non-failing diagnostic if the target runner supports one. Otherwise, report the loss of the warning without changing test outcomes. |
+| `"methodDisplay"` / `"preEnumerateTheories"` / `"appDomain"` | No direct equivalent; document the behavior change |
+
+Example: `{ "parallelizeAssembly": false, "parallelizeTestCollections": true }` becomes `[assembly: Parallelize(Workers = 0, Scope = ExecutionScope.ClassLevel)]` **plus** a runner-level setting (or reported gap) that keeps assemblies from overlapping. Do not collapse it into a fully serial assembly.
+
+If `[assembly: CollectionBehavior(DisableTestParallelization = true)]` is present and the JSON contains only `{ "parallelizeAssembly": false }`, omit `[assembly: Parallelize]`; the omitted collection setting inherits the assembly policy, not xUnit's parallel default.
+
+Do not convert `longRunningTestSeconds` to `[Timeout]` or a runner option that fails or aborts tests. Reserve `[Timeout]` for a source failure deadline such as `[Fact(Timeout = ...)]` or an explicitly requested failure policy. General diagnostic verbosity does not by itself preserve the threshold-triggered warning.
 
 ## 8. Assembly-level attributes
 
@@ -319,12 +344,21 @@ xUnit assembly attributes split into two groups: a few have direct MSTest equiva
 | xUnit | Disposition |
 |---|---|
 | `[assembly: CollectionBehavior(...)]` | Remove -- replaced by `[assembly: Parallelize(...)]` (Section 7) |
+| `[assembly: Parallelization(...)]` (xUnit v3 4.0+) | Remove after translating the effective mode and thread limit or reporting an unsupported mode (Section 7) |
 | `[assembly: TestCaseOrderer(...)]` | Remove + reimplement with MSTest extensibility if needed (flag for manual) |
 | `[assembly: TestCollectionOrderer(...)]` | Remove + flag for manual |
 | `[assembly: TestFramework(...)]` | Remove |
 | `[assembly: CaptureConsole]` (xUnit v3) | Remove -- MSTest does not capture console by default |
 | `[assembly: Xunit.Trait("Category", "v")]` | `[assembly: TestCategory("v")]` (applies the category to every test in the assembly -- `TestCategoryAttribute` targets `Assembly`, `Class`, and `Method`) |
-| `[assembly: Xunit.Trait("k", "v")]` (non-category key) | **No direct equivalent at assembly scope** -- `TestPropertyAttribute` targets only `Class`/`Method`. Either collapse to `[assembly: TestCategory("v")]` if the value alone filters cleanly, or push down to every test class as `[TestProperty("k", "v")]` |
+| `[assembly: Xunit.Trait("Owner", "alice")]` | `[Owner("alice")]` on every affected test method; never at assembly or class scope |
+| `[assembly: Xunit.Trait("k", "v")]` (other non-category/non-owner key) | **No direct equivalent at assembly scope** -- `TestPropertyAttribute` targets only `Class`/`Method`. Either collapse to `[assembly: TestCategory("v")]` if the value alone filters cleanly, or push down to every test class as `[TestProperty("k", "v")]` |
+
+For owner traits, calculate each test's effective metadata before removing the
+xUnit attributes. Deduplicate identical owner values. If method, class, or
+assembly owners conflict, or an inherited/shared test method cannot preserve
+different effective owners across its classes, flag the mapping for manual
+review rather than silently choosing or overwriting an owner. Never route
+`Owner` through the generic `TestProperty` or category fallback.
 
 ## 9. Packages
 
@@ -339,14 +373,25 @@ xUnit assembly attributes split into two groups: a few have direct MSTest equiva
 
 **Add** MSTest v4 -- pick exactly one of:
 
-```xml
-<!-- Option A: metapackage (pulls in TestFramework + TestAdapter + Analyzers + Microsoft.NET.Test.Sdk) -->
-<PackageReference Include="MSTest" Version="4.1.0" />
-```
+The versions below are illustrative known-compatible pins. Resolve the current stable versions
+from the project's configured package source and pin those exact versions during a real migration.
 
 ```xml
-<!-- Option B: MSTest.Sdk -- defaults to MTP; set <UseVSTest>true</UseVSTest> to preserve VSTest. -->
-<!--           UseVSTest pulls in Microsoft.NET.Test.Sdk automatically -- no extra PackageReference needed. -->
+<!-- Option A: metapackage (includes Microsoft.NET.Test.Sdk + TestAdapter + TestFramework + Analyzers) -->
+<PackageReference Include="MSTest" Version="4.1.0" />
+<!-- Keep VSTest explicit and reviewable when that is the source runner. -->
+<PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.1" />
+```
+
+The explicit `Microsoft.NET.Test.Sdk` line intentionally duplicates the metapackage's transitive
+dependency: when preserving VSTest, retain and update a source project's explicit pin so runner and
+version compatibility remain reviewable. For the illustrated MSTest 4.1.0 pin, use 18.0.1+;
+keeping 17.x causes `NU1605`. Do not add an explicit pin to an MTP project that did not have one.
+
+```xml
+<!-- Option B: MSTest.Sdk -- 4.1.0 is an example resolved pin; it defaults to MTP. -->
+<!-- Set <UseVSTest>true</UseVSTest> to preserve VSTest. UseVSTest supplies
+     Microsoft.NET.Test.Sdk, but retain a source project's existing explicit pin. -->
 <Project Sdk="MSTest.Sdk/4.1.0">
   <PropertyGroup>
     <!-- Keep the project's existing TargetFramework; do not change it during migration. -->
@@ -355,7 +400,7 @@ xUnit assembly attributes split into two groups: a few have direct MSTest equiva
 </Project>
 ```
 
-Prefer pinning the `MSTest.Sdk` version in `global.json` (especially in solutions with several test projects) so the version lives in one place:
+Prefer pinning the resolved exact `MSTest.Sdk` version in `global.json` (especially in solutions with several test projects) so the version lives in one place. The `4.1.0` below remains the same illustrative pin:
 
 ```json
 {
@@ -383,6 +428,6 @@ With the pin in `global.json`, the project line simplifies to `<Project Sdk="MST
 | `Xunit.StaFact` (`[StaFact]`, `[WpfFact]`) | No equivalent -- manual STA thread or flag for review |
 | `Xunit.Priority` (`[TestCaseOrderer]`) | MSTest ordering is different -- flag for manual |
 | `Verify.Xunit` | `Verify.MSTest` (swap the package; same usage) |
-| `FluentAssertions` / `Shouldly` / `AwesomeAssertions` | Keep -- assertion libraries are framework-agnostic. (`AwesomeAssertions` is a fork of `FluentAssertions` and ships in the `FluentAssertions` namespace for API compat -- no source changes needed.) |
+| `FluentAssertions` / `Shouldly` / `AwesomeAssertions` | Keep the existing package and namespace -- assertion libraries are framework-agnostic. `AwesomeAssertions` uses the `AwesomeAssertions` namespace, not `FluentAssertions`. Only if the user explicitly requests a package swap, update matching `using`, `global using`, and project `<Using Include="...">` imports along with the package reference. |
 | `Moq` / `NSubstitute` / `FakeItEasy` | Keep -- mocking libraries are framework-agnostic |
 | `AutoFixture.Xunit2` (`[AutoData]`) | `AutoFixture` core works, but the auto-data attribute integration requires the xUnit-specific package -- flag for manual |

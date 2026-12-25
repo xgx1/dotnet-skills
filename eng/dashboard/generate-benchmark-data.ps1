@@ -405,6 +405,18 @@ foreach ($verdict in $results.verdicts) {
             } else {
                 0
             }
+            # Implementation prompts that ended after only loading the skill
+            # delivered no work; report them apart from advisory stops (#1160).
+            isolatedImplementationStopRuns = if ($scenario.skillActivationIsolated -and $scenario.skillActivationIsolated.PSObject.Properties['implementationActivationOnlyFailures']) {
+                [int]$scenario.skillActivationIsolated.implementationActivationOnlyFailures
+            } else {
+                0
+            }
+            workKind     = if ($scenario.PSObject.Properties['stimulusWork'] -and $scenario.stimulusWork) {
+                [string]$scenario.stimulusWork.kind
+            } else {
+                $null
+            }
             plugin       = if ($usesAgentActivation -and $null -ne $saPluginForEvidence) {
                 Get-ActivationStatus -Activation $saPluginForEvidence -ExpectActivation $expectActivation -IsReferenceSkill $false
             } elseif ($null -ne $saPluginForEvidence) {
@@ -414,6 +426,11 @@ foreach ($verdict in $results.verdicts) {
             }
             pluginActivationOnlyFailedRuns = if ($scenario.skillActivationPlugin -and $scenario.skillActivationPlugin.PSObject.Properties['failedActivationOnlyCompletions']) {
                 [int]$scenario.skillActivationPlugin.failedActivationOnlyCompletions
+            } else {
+                0
+            }
+            pluginImplementationStopRuns = if ($scenario.skillActivationPlugin -and $scenario.skillActivationPlugin.PSObject.Properties['implementationActivationOnlyFailures']) {
+                [int]$scenario.skillActivationPlugin.implementationActivationOnlyFailures
             } else {
                 0
             }
@@ -706,18 +723,23 @@ foreach ($verdict in $results.verdicts) {
             label = if ($isWorkflow) { "Workflow source" } elseif ($isAgent) { "Agent source" } else { "Skill source" }
             url   = "https://github.com/dotnet/skills/blob/$revision/$sourceRelativePath"
         })
-        $declaredEvalPath = if ($results.PSObject.Properties['evalFile']) {
-            "$($results.evalFile)" -replace '\\', '/'
-        } else {
-            ""
+        # The adapters stamp evalFile on each verdict, so prefer that. Merged
+        # per-plugin results files keep only the first source file's top-level
+        # evalFile, so trust the top-level value only for a single-verdict file
+        # (legacy results written before verdict-level evalFile existed).
+        $evalCandidates = @("$($verdict.evalFile)")
+        if (@($results.verdicts).Count -eq 1) {
+            $evalCandidates += "$($results.evalFile)"
         }
-        $evalRelativePath = if (
-            $declaredEvalPath -match "^tests/$pluginPattern/(?:[A-Za-z0-9._-]+/)+eval\.yaml$" -and
-            $declaredEvalPath -notmatch '(^|/)\.\.(/|$)'
-        ) {
-            $declaredEvalPath
-        } else {
-            "tests/$PluginName/$skillName/eval.yaml"
+        $evalRelativePath = $evalCandidates |
+            ForEach-Object { $_ -replace '\\', '/' } |
+            Where-Object {
+                $_ -match "^tests/$pluginPattern/(?:[A-Za-z0-9._-]+/)+eval\.yaml$" -and
+                $_ -notmatch '(^|/)\.\.(/|$)'
+            } |
+            Select-Object -First 1
+        if (-not $evalRelativePath) {
+            $evalRelativePath = "tests/$PluginName/$skillName/eval.yaml"
         }
         $links.Add([ordered]@{
             label = "Eval source"
@@ -792,6 +814,7 @@ foreach ($verdict in $results.verdicts) {
     $activationExpected = 0   # scenarios where the skill is expected to fire
     $activationFired    = 0   # of those, how many actually fired in the treatment arm
     $anyTimedOut        = $false
+    $anyBaselineTimedOut = $false
 
     $baseN = 0; $baseTime = 0.0; $baseTok = 0.0; $baseIn = 0.0; $baseOut = 0.0; $baseCR = 0.0; $baseCW = 0.0
     $treatN = 0; $treatTime = 0.0; $treatTok = 0.0; $treatIn = 0.0; $treatOut = 0.0; $treatCR = 0.0; $treatCW = 0.0
@@ -874,6 +897,9 @@ foreach ($verdict in $results.verdicts) {
         }
 
         if ($scenario.timedOut -eq $true) { $anyTimedOut = $true }
+        if ($scenario.baselineTimedOut -eq $true -or $scenario.baseline.timedOut -eq $true) {
+            $anyBaselineTimedOut = $true
+        }
 
         # Probe both arms' metrics. The adapters normalize missing wall-time/token
         # telemetry to 0, so zero is an availability sentinel here, not measured
@@ -945,6 +971,9 @@ foreach ($verdict in $results.verdicts) {
         activationExpected = $activationExpected
         activationFired    = $activationFired
         timedOut           = $anyTimedOut
+        baselineTimedOut   = $anyBaselineTimedOut
+        hadRecovery        = ($verdict.executionContext.executorRecovered -eq $true -or
+            @($verdict.recoveredErrors | Where-Object { $null -ne $_ }).Count -gt 0)
         pairedN            = $baseN
         baseAvailable      = $baseAvail
         treatAvailable     = $treatAvail
